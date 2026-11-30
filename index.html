@@ -2663,7 +2663,7 @@ function chatScroll(){
     im.addEventListener("error",chatNoFim,{once:true});
   });
 }
-function renderChat(){const log=document.getElementById("chatLog");if(!S.chat.length){log.innerHTML=`<div class="msg bot">Bom treino${(S.settings.cadastro&&S.settings.cadastro.nome)?", "+esc(S.settings.cadastro.nome):""} 💪 Sou seu coach.\nPosso: dar a **leitura do dia** (libera ou segura o treino pelo seu sono), montar o **treino de hoje** com as cargas, ler **prints** que você anexar 📎 (sono, balança, alimentação) e **atualizar sua base** sozinho.\n\nToque numa sugestão ou me pergunte.</div>`;}else log.innerHTML=S.chat.map(m=>`<div class="msg ${m.role==='user'?'me':'bot'}">${fmtMsg(m.text)}${m.img?`<img src="${m.img}">`:''}</div>`).join("");chatScroll();}
+function renderChat(){const log=document.getElementById("chatLog");if(!S.chat.length){log.innerHTML=`<div class="msg bot">Bom treino${(S.settings.cadastro&&S.settings.cadastro.nome)?", "+esc(S.settings.cadastro.nome):""} 💪 Sou seu coach.\nPosso: dar a **leitura do dia** (libera ou segura o treino pelo seu sono), montar o **treino de hoje** com as cargas, ler **prints** que você anexar 📎 (sono, balança, alimentação) e **atualizar sua base** sozinho.\n\nToque numa sugestão ou me pergunte.</div>`;}else log.innerHTML=S.chat.map(m=>`<div class="msg ${m.role==='user'?'me':'bot'}">${fmtMsg(m.text)}${m.img?`<img src="${m.img}">`:''}</div>`).join("");renderBotaoFicha();chatScroll();}
 function fmtMsg(t){return (t||"").replace(/</g,"&lt;").replace(/\*\*(.+?)\*\*/g,"<b>$1</b>");}
 const SUGGEST=["Posso treinar hoje?","Qual é o treino de hoje?","Meu progresso","O que subir de carga?"];
 function renderSuggest(){document.getElementById("suggestBar").innerHTML=SUGGEST.map(s=>`<button>${s}</button>`).join("");document.querySelectorAll("#suggestBar button").forEach(b=>b.onclick=()=>{document.getElementById("chatText").value=b.textContent;sendChat();});}
@@ -2703,9 +2703,11 @@ async function geminiCall(body,onStatus){
         // O proxy avisa quando a cota mensal daquela instalação acabou.
         if(res.status===429&&j&&j.error==="limite_mensal")
           return{erro:j.mensagem,status:429,limite:true};
-        const txt=j.candidates?.[0]?.content?.parts?.[0]?.text;
+        const cand=j.candidates?.[0];
+        const txt=(cand?.content?.parts||[]).filter(p=>p&&typeof p.text==="string"&&!p.thought).map(p=>p.text).join("");
         if(txt){if(S.settings.geminiModel!==m){S.settings.geminiModel=m;save(true);}return{texto:txt,modelo:m,status:200};}
-        ultimoErro=j.error?.message||("HTTP "+res.status);ultimoStatus=res.status;
+        ultimoErro=j.error?.message||(res.ok&&cand?.finishReason?("resposta vazia ("+cand.finishReason+")"):("HTTP "+res.status));ultimoStatus=res.status;
+        if(res.ok)break;               // 200 sem texto (bloqueio/limite) → tenta o próximo modelo
         if(RETRY_STATUS.includes(res.status)){
           if(tent<2){await sleepMs(BACKOFF_MS[tent]);continue;}
           break;                       // esgotou as tentativas → próximo modelo
@@ -2728,16 +2730,17 @@ function gemErroMsg(r){
     ? "O assistente recusou a requisição. Se acabou de acontecer com um print, tente uma imagem menor ou mais nítida."
     : "**Chave do Gemini inválida ou sem permissão.** Gere outra em aistudio.google.com/apikey e cole em Ajustes.";
   if(st===0)return"Sem conexão com a internet. Verifique a rede e tente de novo.";
+  if(st===200)return"A IA não devolveu conteúdo ("+(r.erro||"resposta vazia")+"). Tente de novo com outra foto, mais nítida.";
   return r.erro||"Erro desconhecido.";
 }
 /* Reduz o print antes de enviar: menos peso = menos timeout e menos cota gasta. */
-function shrinkImage(dataUrl,mime,maxW=1280,q=0.82){
+function shrinkImage(dataUrl,mime,maxW=1600,q=0.85){
   return new Promise(res=>{
     try{
       const img=new Image();
       img.onload=()=>{
         try{
-          const esc=Math.min(1,maxW/img.width);
+          const esc=Math.min(1,maxW/Math.max(img.width,img.height));
           if(esc>=1&&mime==="image/jpeg")return res({dataUrl,mime});
           const c=document.createElement("canvas");
           c.width=Math.round(img.width*esc);c.height=Math.round(img.height*esc);
@@ -2773,27 +2776,87 @@ async function sendChat(){const el=document.getElementById("chatText");const q=e
 // anexar print do sono
 document.getElementById("attachBtn").onclick=()=>document.getElementById("imgFile").click();
 document.getElementById("imgFile").onchange=async e=>{
-  const fs=[...e.target.files].filter(f=>f.type.startsWith("image/")).slice(0,4);
-  e.target.value="";if(!fs.length)return;
-  const imgs=await Promise.all(fs.map(f=>new Promise(res=>{const rd=new FileReader();rd.onload=()=>res({dataUrl:rd.result,mime:f.type});rd.onerror=()=>res(null);rd.readAsDataURL(f);})));
+  const todos=[...e.target.files];
+  // Alguns celulares entregam a foto (principalmente HEIC do iPhone) sem tipo
+  // definido; antes ela era descartada em silêncio e "nada acontecia".
+  const fs=todos.filter(ehImagem).slice(0,4);
+  e.target.value="";
+  if(!fs.length){if(todos.length)addChat("bot","Não consegui abrir esse arquivo como imagem. Mande uma **foto** ou **print** (JPG, PNG, WEBP ou HEIC).");return;}
+  if(todos.filter(ehImagem).length>4)toast("Li só as 4 primeiras imagens");
+  const imgs=await Promise.all(fs.map(f=>new Promise(res=>{const rd=new FileReader();rd.onload=()=>res({dataUrl:rd.result,mime:mimeDe(f)});rd.onerror=()=>res(null);rd.readAsDataURL(f);})));
   handleImages(imgs.filter(Boolean));
 };
+const EXT_IMG={jpg:"image/jpeg",jpeg:"image/jpeg",png:"image/png",webp:"image/webp",heic:"image/heic",heif:"image/heif",gif:"image/gif",bmp:"image/bmp"};
+function extDe(f){return((f.name||"").split(".").pop()||"").toLowerCase();}
+function ehImagem(f){return(f.type||"").startsWith("image/")||!!EXT_IMG[extDe(f)];}
+function mimeDe(f){return(f.type&&f.type.startsWith("image/"))?f.type:(EXT_IMG[extDe(f)]||"image/jpeg");}
+/* Extrai JSON da resposta da IA mesmo quando vem com ```cercas```, texto em volta
+   ou cortada no meio (resposta longa que bateu no limite de tokens): nesse caso
+   fecha as aspas/colchetes abertos e aproveita tudo o que veio completo. */
+function parseJsonIA(txt){
+  if(!txt)return null;
+  let t=String(txt).replace(/```(?:json)?/gi,"").trim();
+  const i=t.indexOf("{");if(i<0)return null;
+  t=t.slice(i);
+  try{return JSON.parse(t);}catch(e){}
+  const f=t.lastIndexOf("}");
+  if(f>0){try{return JSON.parse(t.slice(0,f+1));}catch(e){}}
+  // reparo de JSON truncado
+  for(let corte=t.length;corte>0;){
+    const s=t.slice(0,corte);
+    const pilha=[];let str=false,escp=false;
+    for(const ch of s){
+      if(str){if(escp)escp=false;else if(ch==="\\")escp=true;else if(ch==='"')str=false;continue;}
+      if(ch==='"')str=true;else if(ch==="{"||ch==="[")pilha.push(ch);else if(ch==="}"||ch==="]")pilha.pop();
+    }
+    let cand=s;if(str)cand+='"';
+    cand=cand.replace(/[,:\s]+$/,"");
+    cand+=pilha.reverse().map(c=>c==="{"?"}":"]").join("");
+    try{const o=JSON.parse(cand);if(o&&typeof o==="object"){o._truncado=true;return o;}}catch(e){}
+    // recua até a vírgula anterior (descarta o item incompleto) e tenta de novo
+    const v=s.lastIndexOf(",",corte-1);if(v<=0)break;corte=v;
+  }
+  return null;
+}
+/* "8-12", "8 a 12", "10", "12/10/8", "até a falha" → [min,max] */
+function faixaReps(v){
+  if(v==null)return[null,null];
+  if(typeof v==="number")return[v,v];
+  const s=String(v).toLowerCase();
+  if(/falha/.test(s))return[8,15];
+  const ns=(s.match(/\d+/g)||[]).map(Number).filter(n=>n>0&&n<=100);
+  if(!ns.length)return[null,null];
+  return[Math.min(...ns),Math.max(...ns)];
+}
+/* Aceita as variações de formato que a IA às vezes devolve. */
+function diasDaFicha(data){
+  if(!data||typeof data!=="object")return[];
+  let dias=data.dias||data.treinos||data.fichas||data.workouts||data.days;
+  if(!Array.isArray(dias)){
+    const ex=data.exercicios||data.exercises;
+    dias=Array.isArray(ex)?[{nome:data.nome||"Treino A",foco:data.foco||"",exercicios:ex}]:[];
+  }
+  return dias.map(d=>Array.isArray(d)?{exercicios:d}:d).filter(d=>d&&typeof d==="object")
+    .map(d=>({...d,exercicios:d.exercicios||d.exercises||d.lista||[]}));
+}
 /* ---------- ficha de treino lida por foto ---------- */
-let fichaPendente=null;
 const TIPOS_VALIDOS=["composto","isolador","unilateral","iso-tempo"];
 /* Normaliza o que a IA devolveu: descarta lixo, completa o que faltou e
    reaproveita a nota de execução quando o exercício existe na biblioteca. */
 function normalizarFicha(data){
-  const dias=(data.dias||[]).map(d=>{
-    const ex=(d.exercicios||[]).map(e=>{
-      const nome=String(e.nome||"").trim();
+  const dias=diasDaFicha(data).map(d=>{
+    const ex=(Array.isArray(d.exercicios)?d.exercicios:[]).map(e=>{
+      if(typeof e==="string")e={nome:e};
+      if(!e||typeof e!=="object")return null;
+      const nome=String(e.nome||e.exercicio||e.name||"").trim();
       if(!nome)return null;
-      const tipo=TIPOS_VALIDOS.includes(e.tipo)?e.tipo:"isolador";
-      let sets=parseInt(e.sets,10); if(!(sets>0&&sets<=10))sets=3;
+      const tipo=TIPOS_VALIDOS.includes(String(e.tipo||"").toLowerCase())?String(e.tipo).toLowerCase():"isolador";
+      let sets=parseInt(e.sets??e.series??e["séries"],10); if(!(sets>0&&sets<=10))sets=3;
       let rMin=parseInt(e.repMin,10),rMax=parseInt(e.repMax,10);
+      if(!(rMin>0)){const fx=faixaReps(e.reps??e.repeticoes??e["repetições"]);if(fx[0]){rMin=fx[0];if(!(rMax>0))rMax=fx[1];}}
       if(!(rMin>0))rMin=tipo==="iso-tempo"?20:8;
       if(!(rMax>0)||rMax<rMin)rMax=tipo==="iso-tempo"?30:Math.max(rMin,12);
-      const carga=parseFloat(e.carga);
+      const carga=parseFloat(String(e.carga??e.peso??"").replace(",","."));
       const daLib=Object.values(EX_LIB).find(x=>x.nome.toLowerCase()===nome.toLowerCase());
       return{nome:daLib?daLib.nome:nome,tipo:daLib?daLib.tipo:tipo,
         sets,warmups:tipo==="composto"?2:0,repMin:rMin,repMax:rMax,
@@ -2802,26 +2865,30 @@ function normalizarFicha(data){
         nota:daLib?daLib.nota:"Importado da sua ficha. Ajuste a orientação se quiser."};
     }).filter(Boolean);
     return ex.length?{nome:String(d.nome||"Treino").trim().slice(0,40),foco:String(d.foco||"").trim().slice(0,60),cardio:false,exercicios:ex}:null;
-  }).filter(Boolean).slice(0,6);
+  }).filter(Boolean);
   return dias;
 }
 /* Mostra o que foi entendido e espera confirmação — nunca sobrescreve calado. */
 function proporFicha(data){
-  const dias=normalizarFicha(data);
+  let dias=normalizarFicha(data);
   if(!dias.length){
     addChat("bot","Reconheci que é uma ficha de treino, mas não consegui extrair os exercícios. Tente uma foto mais nítida, com a ficha reta e bem iluminada — ou cadastre pelo editor em Ajustes.");
     return;
   }
-  fichaPendente=dias;
+  const sobra=dias.length>LETRAS_CICLO.length?dias.length-LETRAS_CICLO.length:0;
+  dias=dias.slice(0,LETRAS_CICLO.length);
   const totalEx=dias.reduce((a,d)=>a+d.exercicios.length,0);
   const comCarga=dias.reduce((a,d)=>a+d.exercicios.filter(e=>e.ref!=null).length,0);
   const corpo=dias.map((d,i)=>`**${LETRAS_CICLO[i]} · ${d.nome}**${d.foco?` — ${d.foco}`:""}\n`+
     d.exercicios.map(e=>`  • ${e.nome} — ${e.sets}× ${e.repMin}${e.repMax!==e.repMin?"-"+e.repMax:""}${e.ref?` · ${e.ref}kg`:""}`).join("\n")).join("\n\n");
-  addChat("bot",`**Li sua ficha** — ${dias.length} treino${dias.length>1?"s":""}, ${totalEx} exercício${totalEx>1?"s":""}${comCarga?`, ${comCarga} com carga`:""}.\n\n${corpo}\n\nConfira se está certo. Se estiver, toque em **Usar esta ficha** abaixo — isso substitui o programa atual. Você pode editar tudo depois em Ajustes.`);
-  renderBotaoFicha();
+  addChat("bot",`**Li sua ficha** — ${dias.length} treino${dias.length>1?"s":""}, ${totalEx} exercício${totalEx>1?"s":""}${comCarga?`, ${comCarga} com carga`:""}.\n\n${corpo}\n\nConfira se está certo. Se estiver, toque em **Usar esta ficha** abaixo — isso substitui o programa atual. Você pode editar tudo depois em Ajustes.${data._truncado?"\n\n⚠️ A leitura veio incompleta — se faltou algum exercício no fim, adicione em Ajustes → Editar exercícios ou mande a foto em partes.":""}${sobra?`\n\n⚠️ A ficha tem mais de ${LETRAS_CICLO.length} treinos; usei os ${LETRAS_CICLO.length} primeiros.`:""}`);
+  S.fichaPendente=dias;save();renderChat();
 }
+/* Os botões são redesenhados a cada renderChat (antes eles sumiam ao trocar de
+   aba ou mandar outra mensagem, e a ficha nunca chegava a ser aplicada). */
 function renderBotaoFicha(){
-  const dock=document.getElementById("chatLog");if(!dock||!fichaPendente)return;
+  const fichaPendente=S.fichaPendente;
+  const dock=document.getElementById("chatLog");if(!dock||!Array.isArray(fichaPendente)||!fichaPendente.length)return;
   const box=document.createElement("div");
   box.className="msg bot";box.style.background="transparent";box.style.padding="0";
   box.innerHTML=`<div class="btn-row" style="margin-top:0">
@@ -2829,19 +2896,22 @@ function renderBotaoFicha(){
     <button class="btn secondary" id="fichaNao">Descartar</button></div>`;
   dock.appendChild(box);chatScroll();
   document.getElementById("fichaOk").onclick=()=>{
-    if(!fichaPendente)return;
+    if(!Array.isArray(S.fichaPendente))return;
     const prog={};
-    fichaPendente.forEach((d,i)=>{prog[LETRAS_CICLO[i]]=d;});
+    S.fichaPendente.forEach((d,i)=>{prog[LETRAS_CICLO[i]]=d;});
     S.program=prog;S.settings.modeloTreino=null;S.draft=null;
+    // sai do plano pré-definido, senão uma revisão futura dele sobrescreveria a ficha
+    delete S.settings.planoAplicado;delete S.settings.planoRev;delete S.settings.planoInicio;
+    S.fichaPendente=null;
     save();
     PROGRAMA=S.program;CICLO=Object.keys(S.program);curLetra=CICLO[0];
     initToday();if(typeof renderModeloTreino==="function")renderModeloTreino();
-    fichaPendente=null;box.remove();
+    box.remove();
     addChat("bot","Pronto ✔ Sua ficha virou o programa do app. Abra a aba **Hoje** para registrar o treino, e ajuste o que quiser em **Ajustes → Editar exercícios**.");
     toast("Ficha importada ✔");
   };
   document.getElementById("fichaNao").onclick=()=>{
-    fichaPendente=null;box.remove();
+    S.fichaPendente=null;box.remove();
     addChat("bot","Ficha descartada. Você pode mandar outra foto, escolher um modelo pronto em Ajustes, ou cadastrar manualmente.");
   };
 }
@@ -2911,21 +2981,23 @@ Regras para a ficha:
  - "repMin"/"repMax": se a ficha disser "10", use 10 e 10. Se disser "8-12", use 8 e 12. Se disser "até a falha", use 8 e 15.
  - "carga": o peso em kg SÓ se estiver escrito na ficha; caso contrário, null.
  - Ignore aquecimento, alongamento e observações que não sejam exercícios com séries.
+ - Inclua TODOS os exercícios visíveis, na ordem da ficha. JSON compacto, sem espaços nem quebras de linha desnecessárias.
 
 SE FOR "outro": {"tipo":"outro","motivo":"descreva em uma frase o que a imagem mostra"}`;
   try{
     const small=await Promise.all(imgs.map(im=>shrinkImage(im.dataUrl,im.mime)));
     const parts=[{text:prompt},...small.map(im=>({inline_data:{mime_type:im.mime,data:im.dataUrl.split(",")[1]}}))];
-    const g=await geminiCall({contents:[{role:"user",parts}]},setStatus);
-    const mt=(g.texto||"").match(/\{[\s\S]*\}/);tmp.remove();
-    if(!mt){addChat("bot","Não consegui ler "+(n===1?"o print":"os prints")+".\n\n"+(g.texto?"A IA respondeu mas sem dados reconhecíveis. Confira se são as telas de sono do Samsung Health.":gemErroMsg(g)));return;}
-    const data=JSON.parse(mt[0]);
+    const g=await geminiCall({contents:[{role:"user",parts}],
+      generationConfig:{responseMimeType:"application/json",temperature:0.1,maxOutputTokens:16384}},setStatus);
+    const data=parseJsonIA(g.texto);tmp.remove();
+    if(!data){addChat("bot","Não consegui ler "+(n===1?"a imagem":"as imagens")+".\n\n"+(g.texto?"A IA respondeu, mas não num formato que eu entenda. Tente de novo — se for ficha de treino, uma foto reta, bem iluminada e sem cortar as bordas ajuda.":gemErroMsg(g)));return;}
+    const tipoLido=String(data.tipo||"").toLowerCase();
+    if(tipoLido==="ficha"||(!tipoLido&&diasDaFicha(data).length)){ proporFicha(data); return; }
 
-    if(data.tipo==="outro"){
+    if(tipoLido==="outro"){
       addChat("bot",`Não reconheci ${n===1?"essa imagem":"essas imagens"} como tela de saúde nem como ficha de treino.${data.motivo?` Parece ser: ${esc(data.motivo)}.`:""}\n\nEu leio: prints de sono, telas de balança, e fichas de treino (inclusive foto de papel).`);
       return;
     }
-    if(data.tipo==="ficha"){ proporFicha(data); return; }
 
     // usa a data do próprio print quando ela aparecer; senão, hoje
     const iso=(typeof data.dataColeta==="string"&&/^\d{4}-\d{2}-\d{2}$/.test(data.dataColeta))?data.dataColeta:todayISO();
