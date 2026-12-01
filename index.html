@@ -236,6 +236,8 @@ main{max-width:640px;margin:0 auto;padding:16px 16px 24px}
 .chat-row textarea{flex:1;background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:11px;color:var(--text);resize:none;max-height:90px}
 .chat-btn{width:46px;height:46px;flex:0 0 auto;border-radius:12px;display:grid;place-items:center;font-size:19px;border:1px solid var(--border);background:var(--surface)}
 .chat-btn.send{background:var(--accent);color:#fff;border-color:transparent}
+.chat-btn.rec{background:#e5484d;color:#fff;border-color:transparent;animation:recPulse 1.2s ease-in-out infinite}
+@keyframes recPulse{50%{box-shadow:0 0 0 6px rgba(229,72,77,.25)}}
 
 .row{display:flex;gap:10px}.row>*{flex:1}
 label.f{display:block;font-size:12px;color:var(--muted);font-weight:700;margin:10px 0 5px}
@@ -629,6 +631,8 @@ details pre{background:var(--bg);border:1px solid var(--border);border-radius:10
   <div class="chat-row">
     <button class="chat-btn" id="attachBtn" title="Anexar print">📎</button>
     <input type="file" id="imgFile" accept="image/*" multiple hidden>
+    <button class="chat-btn" id="recCancel" title="Cancelar gravação" style="display:none">✕</button>
+    <button class="chat-btn" id="micBtn" title="Gravar áudio para o coach">🎤</button>
     <textarea id="chatText" rows="1" placeholder="Fale com o coach..."></textarea>
     <button class="chat-btn send" id="chatSend">↑</button>
   </div>
@@ -2767,7 +2771,7 @@ function ruleCoach(q){q=q.toLowerCase();const r=readiness(),next=nextLetter(),w=
   if(/treino de hoje|qual treino|lista|exerc/.test(q)){let t=`**Treino ${next} · ${w.nome}** — ${w.foco}${w.cardio?" · 🏃 cardio Zona 2 após":""}\n\n`;w.exercicios.forEach(ex=>{const rf=refFor(ex,next),v=verdict(ex,next);t+=`• **${ex.nome}** — ${ex.sets}×${ex.repMin}–${ex.repMax}${ex.tipo==='iso-tempo'?'s':''}, RIR ${ex.rir}${rf?` · ref ${rf}${ex.tipo==='iso-tempo'?'s':'kg'}`:''}${v.type==='up'?` → ${v.txt}`:''}${ex.alerta?` ⚠️ ${ex.alerta}`:''}\n`;});t+=`\nReporta as séries juntas (peso×reps) que eu registro, ou toca em cada exercício na aba **Hoje**.`;return t;}
   if(/progresso|evolu|como (estou|vou)/.test(q)){const fin=S.sessions.filter(s=>s.finished);let ready=0;CICLO.forEach(l=>PROGRAMA[l].exercicios.forEach(ex=>{if(verdict(ex,l).type==="up")ready++;}));const sonos=[...S.diary].filter(d=>d.sonoPont!=null).map(d=>d.sonoPont);return`**Panorama**\n• Sessões no app: ${fin.length}\n• Prontos p/ subir carga: **${ready}**\n• Sono recente: ${sonos.slice(-3).join(", ")} — ${sonos.slice(-3).some(x=>x<50)?"ainda instável, seu maior limitador agora":"melhorando"}.\n\nAbra a aba **Progresso** e toque em cada indicador pra ver a curva.`;}
   if(/subir|carga/.test(q)){let ups=[];CICLO.forEach(l=>PROGRAMA[l].exercicios.forEach(ex=>{const v=verdict(ex,l);if(v.type==="up")ups.push(`${l}: ${ex.nome} → ${v.txt}`);}));return ups.length?("**Prontos p/ subir carga:**\n• "+ups.join("\n• ")):"Ainda sem registros suficientes no app. Finalize um treino que eu calculo a dupla progressão.";}
-  return`Posso: **leitura do dia**, **treino de hoje** com cargas, **seu progresso** e **o que subir**.\n\nAnexe 📎 e eu leio sozinho: prints de **sono**, telas de **balança** e até **foto da sua ficha de treino** (papel ou app) — nesse caso eu monto o programa inteiro pra você.`;}
+  return`Posso: **leitura do dia**, **treino de hoje** com cargas, **seu progresso** e **o que subir**.\n\nSem ficha? Toque em 🎤 e **dite seu treino** (\"Treino A: supino 4 de 8 a 12…\") que eu monto o programa.\n\nAnexe 📎 e eu leio sozinho: prints de **sono**, telas de **balança** e até **foto da sua ficha de treino** (papel ou app) — nesse caso eu monto o programa inteiro pra você.`;}
 /* Modelos tentados em ordem — o Google muda cotas do plano gratuito com o tempo.
    O que funcionar é memorizado em S.settings.geminiModel para as próximas chamadas. */
 const GEMINI_MODELS=["gemini-flash-latest","gemini-2.5-flash","gemini-flash-lite-latest","gemini-2.0-flash","gemini-2.0-flash-lite"];
@@ -2868,6 +2872,109 @@ PROGRAMA/CARGAS:\n${prog}\nANOTAÇÕES DO USUÁRIO DURANTE OS TREINOS (dor, troc
 document.getElementById("chatSend").onclick=sendChat;
 document.getElementById("chatText").addEventListener("keydown",e=>{if(e.key==="Enter"&&!e.shiftKey){e.preventDefault();sendChat();}});
 async function sendChat(){const el=document.getElementById("chatText");const q=el.value.trim();if(!q)return;el.value="";addChat("user",q);const log=document.getElementById("chatLog");const tmp=document.createElement("div");tmp.className="msg bot";tmp.textContent="…";log.appendChild(tmp);chatScroll();const ans=await coachReply(q);tmp.remove();addChat("bot",ans);}
+// ===== áudio para o coach =====
+/* Grava pelo microfone, converte para WAV 16 kHz mono (formato que o Gemini
+   aceita em qualquer aparelho — o Safari grava mp4 e o Chrome webm) e manda
+   para a IA: se for um treino ditado, vira ficha; senão, vira pergunta ao coach. */
+const REC_MAX_S=180;
+let rec=null;
+function recUI(on){
+  const mic=document.getElementById("micBtn"),cancel=document.getElementById("recCancel"),att=document.getElementById("attachBtn"),txt=document.getElementById("chatText");
+  mic.classList.toggle("rec",on);mic.textContent=on?"⏹":"🎤";mic.title=on?"Parar e enviar":"Gravar áudio para o coach";
+  cancel.style.display=on?"":"none";att.style.display=on?"none":"";
+  txt.disabled=on;if(!on)txt.placeholder="Fale com o coach...";
+}
+function recTick(){
+  if(!rec)return;
+  const s=Math.floor((Date.now()-rec.t0)/1000);
+  document.getElementById("chatText").placeholder=`🔴 Gravando ${Math.floor(s/60)}:${String(s%60).padStart(2,"0")} · ⏹ envia`;
+  if(s>=REC_MAX_S){toast("Limite de 3 minutos — enviando");pararGravacao(true);}
+}
+async function iniciarGravacao(){
+  if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia||typeof MediaRecorder==="undefined"){
+    addChat("bot","Este navegador não deixa gravar áudio. Use o **microfone do teclado** para ditar no campo de texto, ou abra o app pelo Chrome (Android) / Safari (iPhone) atualizado.");return;}
+  let stream;
+  try{stream=await navigator.mediaDevices.getUserMedia({audio:{channelCount:1,echoCancellation:true,noiseSuppression:true}});}
+  catch(e){addChat("bot","Não consegui acessar o microfone"+(e&&e.name==="NotAllowedError"?" — a permissão foi negada. Libere o microfone para este app nas configurações do navegador/celular e tente de novo.":".")+" Enquanto isso, dá para ditar pelo microfone do teclado.");return;}
+  const tipos=["audio/webm;codecs=opus","audio/webm","audio/mp4","audio/ogg;codecs=opus"];
+  const mimeType=tipos.find(t=>MediaRecorder.isTypeSupported&&MediaRecorder.isTypeSupported(t));
+  let mr;try{mr=mimeType?new MediaRecorder(stream,{mimeType}):new MediaRecorder(stream);}
+  catch(e){stream.getTracks().forEach(t=>t.stop());addChat("bot","Não consegui iniciar a gravação neste aparelho. Use o microfone do teclado para ditar.");return;}
+  rec={mr,stream,chunks:[],t0:Date.now(),enviar:false,timer:null};
+  mr.ondataavailable=e=>{if(e.data&&e.data.size)rec&&rec.chunks.push(e.data);};
+  mr.onstop=()=>{
+    const r=rec;rec=null;clearInterval(r.timer);r.stream.getTracks().forEach(t=>t.stop());recUI(false);
+    if(!r.enviar)return;
+    const dur=(Date.now()-r.t0)/1000;
+    if(dur<1.5||!r.chunks.length){toast("Áudio muito curto");return;}
+    handleAudio(new Blob(r.chunks,{type:r.mr.mimeType||mimeType||"audio/webm"}),dur);
+  };
+  mr.start(1000);rec.timer=setInterval(recTick,500);recUI(true);recTick();
+}
+function pararGravacao(enviar){if(!rec)return;rec.enviar=enviar;try{rec.mr.stop();}catch(e){}}
+document.getElementById("micBtn").onclick=()=>rec?pararGravacao(true):iniciarGravacao();
+document.getElementById("recCancel").onclick=()=>{pararGravacao(false);toast("Gravação descartada");};
+function blobParaDataUrl(b){return new Promise((res,rej)=>{const rd=new FileReader();rd.onload=()=>res(rd.result);rd.onerror=rej;rd.readAsDataURL(b);});}
+async function audioParaWav(blob){
+  const AC=window.AudioContext||window.webkitAudioContext;if(!AC)return null;
+  const ctx=new AC();
+  try{
+    const ab=await blob.arrayBuffer();
+    const buf=await new Promise((res,rej)=>{const p=ctx.decodeAudioData(ab,res,rej);if(p&&p.then)p.then(res,rej);});
+    const SR=16000,len=Math.max(1,Math.ceil(buf.duration*SR));
+    const OAC=window.OfflineAudioContext||window.webkitOfflineAudioContext;
+    const off=new OAC(1,len,SR);const src=off.createBufferSource();src.buffer=buf;src.connect(off.destination);src.start(0);
+    const out=await new Promise((res,rej)=>{off.oncomplete=e=>res(e.renderedBuffer);const p=off.startRendering();if(p&&p.then)p.then(res,rej);});
+    const pcm=out.getChannelData(0),dv=new DataView(new ArrayBuffer(44+pcm.length*2));
+    const w=(o,str)=>{for(let i=0;i<str.length;i++)dv.setUint8(o+i,str.charCodeAt(i));};
+    w(0,"RIFF");dv.setUint32(4,36+pcm.length*2,true);w(8,"WAVE");w(12,"fmt ");dv.setUint32(16,16,true);dv.setUint16(20,1,true);dv.setUint16(22,1,true);
+    dv.setUint32(24,SR,true);dv.setUint32(28,SR*2,true);dv.setUint16(32,2,true);dv.setUint16(34,16,true);w(36,"data");dv.setUint32(40,pcm.length*2,true);
+    for(let i=0;i<pcm.length;i++){const v=Math.max(-1,Math.min(1,pcm[i]));dv.setInt16(44+i*2,v<0?v*0x8000:v*0x7fff,true);}
+    return new Blob([dv],{type:"audio/wav"});
+  }catch(e){return null;}
+  finally{try{ctx.close();}catch(e){}}
+}
+async function handleAudio(blob,dur){
+  const seg=Math.round(dur);
+  if(!S.settings.geminiKey&&!proxyAtivo()){addChat("user",`🎤 (áudio de ${seg}s)`);addChat("bot","Para eu **entender áudio** preciso do assistente ativo. Sem ele, dite pelo **microfone do teclado** no campo de texto.");return;}
+  const log=document.getElementById("chatLog");const tmp=document.createElement("div");tmp.className="msg bot";tmp.textContent="Ouvindo o áudio…";log.appendChild(tmp);chatScroll();
+  const setStatus=t=>{tmp.textContent="Ouvindo o áudio… "+t;chatNoFim();};
+  try{
+    const wav=await audioParaWav(blob);
+    const env=wav||blob;
+    const mime=wav?"audio/wav":(String(blob.type||"audio/webm").split(";")[0]);
+    const b64=(await blobParaDataUrl(env)).split(",")[1];
+    const prompt=`Você recebe um ÁUDIO em português do Brasil gravado por alguém que usa um app de treino, falando com o coach.
+
+PRIMEIRO transcreva fielmente o que a pessoa disse em "transcricao". Depois classifique em "tipo":
+ • "ficha" — a pessoa está DITANDO um programa/ficha de treino (lista de exercícios, de preferência com séries e repetições, para um ou vários treinos: A/B/C, segunda/quarta, push/pull...);
+ • "conversa" — qualquer outra coisa (pergunta, relato do treino, dúvida, recado ao coach).
+
+Responda APENAS um JSON válido, sem texto extra e sem markdown.
+
+SE FOR "conversa": {"tipo":"conversa","transcricao":"..."}
+
+SE FOR "ficha", use este formato, acrescentando "transcricao":
+${regrasFicha()}
+Regras extras para fala:
+ - Números falados viram números ("quatro de dez a doze" → sets 4, repMin 10, repMax 12; "três por quinze" → sets 3, repMin 15, repMax 15).
+ - Se a pessoa não disser séries, use 3; se não disser repetições, use 8 e 12.
+ - "carga" só se ela falar o peso; senão null.
+ - Ignore hesitações, correções e repetições da fala ("não, peraí, é quatro séries" → use a versão corrigida).
+ - Se ela ditar os treinos sem nomeá-los, chame de "Treino A", "Treino B"... na ordem em que aparecem.`;
+    const g=await geminiCall({contents:[{role:"user",parts:[{text:prompt},{inline_data:{mime_type:mime,data:b64}}]}],
+      generationConfig:{responseMimeType:"application/json",temperature:0.1,maxOutputTokens:16384}},setStatus);
+    const data=parseJsonIA(g.texto);tmp.remove();
+    if(!data){addChat("user",`🎤 (áudio de ${seg}s)`);addChat("bot","Não consegui entender o áudio.\n\n"+(g.texto?"Tente gravar de novo num lugar mais silencioso, falando perto do celular.":gemErroMsg(g)));return;}
+    const fala=String(data.transcricao||"").trim();
+    addChat("user",`🎤 ${fala||`(áudio de ${seg}s)`}`);
+    const tipo=String(data.tipo||"").toLowerCase();
+    if(tipo==="ficha"||(!tipo&&diasDaFicha(data).length)){proporFicha(data,"audio");return;}
+    if(!fala){addChat("bot","Não consegui entender o que foi dito. Tente gravar de novo, falando perto do celular.");return;}
+    const t2=document.createElement("div");t2.className="msg bot";t2.textContent="…";log.appendChild(t2);chatScroll();
+    const ans=await coachReply(fala);t2.remove();addChat("bot",ans);
+  }catch(err){tmp.remove();addChat("bot","Erro ao processar o áudio: "+(err&&err.message?err.message:"falha desconhecida")+". Dá para ditar pelo microfone do teclado.");}
+}
 // anexar print do sono
 document.getElementById("attachBtn").onclick=()=>document.getElementById("imgFile").click();
 document.getElementById("imgFile").onchange=async e=>{
@@ -2964,10 +3071,11 @@ function normalizarFicha(data){
   return dias;
 }
 /* Mostra o que foi entendido e espera confirmação — nunca sobrescreve calado. */
-function proporFicha(data){
+function proporFicha(data,origem){
+  const audio=origem==="audio";
   let dias=normalizarFicha(data);
   if(!dias.length){
-    addChat("bot","Reconheci que é uma ficha de treino, mas não consegui extrair os exercícios. Tente uma foto mais nítida, com a ficha reta e bem iluminada — ou cadastre pelo editor em Ajustes.");
+    addChat("bot",audio?"Entendi que você ditou um treino, mas não consegui separar os exercícios. Grave de novo falando devagar: o nome do treino (\"Treino A\"), depois cada exercício com séries e repetições — ou cadastre pelo editor em Ajustes.":"Reconheci que é uma ficha de treino, mas não consegui extrair os exercícios. Tente uma foto mais nítida, com a ficha reta e bem iluminada — ou cadastre pelo editor em Ajustes.");
     return;
   }
   const sobra=dias.length>LETRAS_CICLO.length?dias.length-LETRAS_CICLO.length:0;
@@ -2976,7 +3084,7 @@ function proporFicha(data){
   const comCarga=dias.reduce((a,d)=>a+d.exercicios.filter(e=>e.ref!=null).length,0);
   const corpo=dias.map((d,i)=>`**${LETRAS_CICLO[i]} · ${d.nome}**${d.foco?` — ${d.foco}`:""}\n`+
     d.exercicios.map(e=>`  • ${e.nome} — ${e.sets}× ${e.repMin}${e.repMax!==e.repMin?"-"+e.repMax:""}${e.ref?` · ${e.ref}kg`:""}`).join("\n")).join("\n\n");
-  addChat("bot",`**Li sua ficha** — ${dias.length} treino${dias.length>1?"s":""}, ${totalEx} exercício${totalEx>1?"s":""}${comCarga?`, ${comCarga} com carga`:""}.\n\n${corpo}\n\nConfira se está certo. Se estiver, toque em **Usar esta ficha** abaixo — isso substitui o programa atual. Você pode editar tudo depois em Ajustes.${data._truncado?"\n\n⚠️ A leitura veio incompleta — se faltou algum exercício no fim, adicione em Ajustes → Editar exercícios ou mande a foto em partes.":""}${sobra?`\n\n⚠️ A ficha tem mais de ${LETRAS_CICLO.length} treinos; usei os ${LETRAS_CICLO.length} primeiros.`:""}`);
+  addChat("bot",`**${audio?"Montei sua ficha pelo áudio":"Li sua ficha"}** — ${dias.length} treino${dias.length>1?"s":""}, ${totalEx} exercício${totalEx>1?"s":""}${comCarga?`, ${comCarga} com carga`:""}.\n\n${corpo}\n\nConfira se está certo. Se estiver, toque em **Usar esta ficha** abaixo — isso substitui o programa atual. Você pode editar tudo depois em Ajustes.${data._truncado?"\n\n⚠️ A leitura veio incompleta — se faltou algum exercício no fim, adicione em Ajustes → Editar exercícios ou "+(audio?"grave em partes (um treino por áudio)":"mande a foto em partes")+".":""}${sobra?`\n\n⚠️ A ficha tem mais de ${LETRAS_CICLO.length} treinos; usei os ${LETRAS_CICLO.length} primeiros.`:""}`);
   S.fichaPendente=dias;save();renderChat();
 }
 /* Os botões são redesenhados a cada renderChat (antes eles sumiam ao trocar de
@@ -3104,6 +3212,17 @@ function registrarRefeicoesDoPrint(data){
   addChat("bot",txt);
   toast(novas.length?"Refeições registradas ✔":"Nada novo para registrar");
 }
+/* Formato e regras da ficha — usado pela leitura de imagem e pela de áudio. */
+function regrasFicha(){return `{"tipo":"ficha","dias":[{"nome":"Treino A","foco":"Peito e tríceps","exercicios":[{"nome":"Supino reto","tipo":"composto","sets":4,"repMin":8,"repMax":12,"carga":60}]}]}
+Regras para a ficha:
+ - Um objeto em "dias" para CADA treino distinto (Treino A/B/C, Ficha 1/2, Segunda/Quarta, Push/Pull...). Se a ficha tiver um treino só, devolva um único dia.
+ - "tipo" de cada exercício deve ser um destes: "composto" (multiarticular: agachamento, supino, remada, terra, desenvolvimento, leg press), "isolador" (monoarticular: rosca, tríceps, elevação lateral, extensora, panturrilha), "unilateral" (um lado por vez: serrote, afundo, flexora unilateral) ou "iso-tempo" (sustentação por tempo: prancha, dead hang).
+ - Expanda abreviações para o nome por extenso ("sup inc halt" → "Supino inclinado com halteres"; "cad ext" → "Cadeira extensora").
+ - Quando o exercício corresponder a um destes nomes, use EXATAMENTE a grafia da lista: ${Object.values(EX_LIB).map(e=>e.nome).join("; ")}
+ - "repMin"/"repMax": se a ficha disser "10", use 10 e 10. Se disser "8-12", use 8 e 12. Se disser "até a falha", use 8 e 15.
+ - "carga": o peso em kg SÓ se estiver escrito na ficha; caso contrário, null.
+ - Ignore aquecimento, alongamento e observações que não sejam exercícios com séries.
+ - Inclua TODOS os exercícios visíveis, na ordem da ficha. JSON compacto, sem espaços nem quebras de linha desnecessárias.`;}
 async function handleImages(imgs){
   if(!imgs.length)return;
   const n=imgs.length;
@@ -3111,7 +3230,6 @@ async function handleImages(imgs){
   if(!S.settings.geminiKey&&!proxyAtivo()){addChat("bot","Para eu **ler os prints automaticamente** preciso do assistente ativo. Sem ele, me diga os números: pontuação do sono, recuperação física %, ciclos, profundo e REM (min), ou o peso da balança — eu registro no diário.");return;}
   const log=document.getElementById("chatLog");const tmp=document.createElement("div");tmp.className="msg bot";tmp.textContent=n===1?"Lendo o print…":`Lendo os ${n} prints…`;log.appendChild(tmp);chatScroll();
   const setStatus=t=>{tmp.textContent=(n===1?"Lendo o print… ":`Lendo os ${n} prints… `)+t;chatNoFim();};
-  const nomesConhecidos=Object.values(EX_LIB).map(e=>e.nome).join("; ");
   const prompt=`Você recebe ${n===1?"uma imagem":`${n} imagens`} enviadas por alguém que usa um app de treino e saúde.
 
 PRIMEIRO classifique o conteúdo em "tipo":
@@ -3127,16 +3245,7 @@ SE FOR "saude", use este formato (null onde o campo não aparecer):
 Converta horas:min em minutos (ex.: 1h12 = 72). Use ponto como separador decimal.
 
 SE FOR "ficha", use este formato:
-{"tipo":"ficha","dias":[{"nome":"Treino A","foco":"Peito e tríceps","exercicios":[{"nome":"Supino reto","tipo":"composto","sets":4,"repMin":8,"repMax":12,"carga":60}]}]}
-Regras para a ficha:
- - Um objeto em "dias" para CADA treino distinto (Treino A/B/C, Ficha 1/2, Segunda/Quarta, Push/Pull...). Se a ficha tiver um treino só, devolva um único dia.
- - "tipo" de cada exercício deve ser um destes: "composto" (multiarticular: agachamento, supino, remada, terra, desenvolvimento, leg press), "isolador" (monoarticular: rosca, tríceps, elevação lateral, extensora, panturrilha), "unilateral" (um lado por vez: serrote, afundo, flexora unilateral) ou "iso-tempo" (sustentação por tempo: prancha, dead hang).
- - Expanda abreviações para o nome por extenso ("sup inc halt" → "Supino inclinado com halteres"; "cad ext" → "Cadeira extensora").
- - Quando o exercício corresponder a um destes nomes, use EXATAMENTE a grafia da lista: ${nomesConhecidos}
- - "repMin"/"repMax": se a ficha disser "10", use 10 e 10. Se disser "8-12", use 8 e 12. Se disser "até a falha", use 8 e 15.
- - "carga": o peso em kg SÓ se estiver escrito na ficha; caso contrário, null.
- - Ignore aquecimento, alongamento e observações que não sejam exercícios com séries.
- - Inclua TODOS os exercícios visíveis, na ordem da ficha. JSON compacto, sem espaços nem quebras de linha desnecessárias.
+${regrasFicha()}
 
 ${PROMPT_ALIMENTACAO}
 
